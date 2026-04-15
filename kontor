@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+# kontor - Save and restore macOS window layouts per display
+#
+# Usage:
+#   kontor save <profile> [description]   Save current window layout
+#   kontor <profile>                      Restore a saved layout
+#   kontor list                           List all saved profiles
+#   kontor rm <profile>                   Delete a saved profile
+#   kontor rename <old> <new>             Rename a profile
+#   kontor edit <profile>                 Open profile JSON in $EDITOR
+#   kontor current                        Show current window positions (no save)
+#   kontor displays                       Show connected displays
+#   kontor help                           Show this help message
+
+set -euo pipefail
+
+LAYOUT_DIR="$HOME/.config/kontor"
+mkdir -p "$LAYOUT_DIR"
+
+# Display guard — set KONTOR_DISPLAY to lock restore to a specific monitor
+# Run `kontor displays` to find the model name, then:
+#   export KONTOR_DISPLAY="DELL U2723QE"   (or whatever yours reports)
+TARGET_DISPLAY="${KONTOR_DISPLAY:-}"
+
+# ─── Colors ───────────────────────────────────────────────────────────────────
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+DIM='\033[2m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+check_display() {
+    if [[ -z "$TARGET_DISPLAY" ]]; then
+        return 0
+    fi
+    if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "$TARGET_DISPLAY"; then
+        return 0
+    else
+        echo -e "${RED}error:${RESET} Display '${TARGET_DISPLAY}' is not connected."
+        echo -e "       Run ${CYAN}kontor displays${RESET} to see what's available."
+        return 1
+    fi
+}
+
+# Capture all visible windows using a two-pass approach:
+#   Pass 1: System Events — works for most native apps
+#   Pass 2: Direct app scripting — catches Electron apps (Claude, Spotify, etc.)
+#           whose windows are invisible to System Events
+capture_windows_json() {
+    osascript -l JavaScript << 'JXAEOF'
+const se = Application("System Events");
+const procs = se.processes.whose({visible: true})();
+const windows = [];
+const capturedApps = new Set();
+
+// Pass 1: System Events (reliable for native & most apps)
+// Only capture apps that are not hidden (frontmost or actively shown)
+for (const proc of procs) {
+    const appName = proc.name();
+    // Skip apps that are hidden (Cmd+H)
+    try { if (proc.visible() === false) continue; } catch(e) {}
+    let winIdx = 0;
+    try {
+        const wins = proc.windows();
+        for (const win of wins) {
+            try {
+                const pos = win.position();
+                const sz = win.size();
+                const title = win.name();
+                if (sz[0] > 0 && sz[1] > 0) {
+                    winIdx++;
+                    windows.push({
+                        app: appName,
+                        title: title || "",
+                        idx: winIdx,
+                        method: "se",
+                        x: pos[0],
+                        y: pos[1],
+                        w: sz[0],
+                        h: sz[1]
+                    });
+                    capturedApps.add(appName);
+                }
+            } catch(e) {}
+        }
+    } catch(e) {}
+}
+
+// Pass 2: Direct app scripting for apps SE missed (Electron apps)
+// These apps expose bounds via the Standard Suite scripting interface
+const skipDirect = new Set(["Finder"]);  // Finder always visible but often irrelevant
+
+for (const proc of procs) {
+    const appName = proc.name();
+    if (capturedApps.has(appName) || skipDirect.has(appName)) continue;
+    // Skip hidden apps
+    try { if (proc.visible() === false) continue; } catch(e) {}
+    try {
+        const app = Application(appName);
+        const wins = app.windows();
+        for (let i = 0; i < wins.length; i++) {
+            try {
+                const win = wins[i];
+                const b = win.bounds();
+                const title = win.name() || "";
+                const w = b.width || (b.right - b.left) || 0;
+                const h = b.height || (b.bottom - b.top) || 0;
+                const x = b.x !== undefined ? b.x : (b.left || 0);
+                const y = b.y !== undefined ? b.y : (b.top || 0);
+                if (w > 50 && h > 50) {
+                    windows.push({ app: appName, title, x, y, w, h, idx: i + 1, method: "bounds" });
+                    capturedApps.add(appName);
+                }
+            } catch(e) {}
+        }
+    } catch(e) {}
+}
+
+JSON.stringify(windows, null, 2);
+JXAEOF
+}
+
+# ─── Commands ─────────────────────────────────────────────────────────────────
+
+cmd_save() {
+    local profile="${1:-}"
+    if [[ -z "$profile" ]]; then
+        echo -e "${RED}error:${RESET} Profile name required."
+        echo -e "  Usage: ${CYAN}kontor save <profile> [description]${RESET}"
+        return 1
+    fi
+    shift
+    local description="${*:-}"
+    local outfile="$LAYOUT_DIR/${profile}.json"
+
+    echo -e "${BLUE}Saving layout:${RESET} ${BOLD}${profile}${RESET}"
+
+    local windows_json
+    windows_json=$(capture_windows_json)
+
+    # Build the full profile JSON with metadata
+    _KONTOR_WINDOWS="$windows_json" \
+    _KONTOR_PROFILE="$profile" \
+    _KONTOR_DESC="$description" \
+    _KONTOR_DISPLAY="$TARGET_DISPLAY" \
+    _KONTOR_OUTFILE="$outfile" \
+    python3 << 'PYSAVE'
+import json, os
+from datetime import datetime
+
+windows = json.loads(os.environ['_KONTOR_WINDOWS'])
+profile_name = os.environ['_KONTOR_PROFILE']
+description = os.environ['_KONTOR_DESC']
+display = os.environ['_KONTOR_DISPLAY']
+outfile = os.environ['_KONTOR_OUTFILE']
+
+apps = sorted(set(w['app'] for w in windows))
+
+profile = {
+    'profile': profile_name,
+    'description': description,
+    'savedAt': datetime.now().isoformat(),
+    'display': display,
+    'apps': apps,
+    'windowCount': len(windows),
+    'windows': windows
+}
+
+with open(outfile, 'w') as f:
+    json.dump(profile, f, indent=2)
+
+print(f'  Captured {len(windows)} windows across {len(apps)} apps')
+for app in apps:
+    count = sum(1 for w in windows if w['app'] == app)
+    suffix = f' ({count} windows)' if count > 1 else ''
+    print(f'    - {app}{suffix}')
+PYSAVE
+    [[ $? -ne 0 ]] && { echo -e "${RED}Failed to save layout${RESET}"; return 1; }
+
+    if [[ -n "$description" ]]; then
+        echo -e "  ${DIM}Description: ${description}${RESET}"
+    fi
+    echo -e "${GREEN}Saved to:${RESET} ${DIM}${outfile}${RESET}"
+}
+
+cmd_restore() {
+    local profile="${1:-}"
+    if [[ -z "$profile" ]]; then
+        echo -e "${RED}error:${RESET} Profile name required."
+        echo -e "  Usage: ${CYAN}kontor <profile>${RESET}"
+        return 1
+    fi
+    local infile="$LAYOUT_DIR/${profile}.json"
+
+    if [[ ! -f "$infile" ]]; then
+        echo -e "${RED}error:${RESET} Profile '${profile}' not found."
+        echo -e "       Run ${CYAN}kontor list${RESET} to see available profiles."
+        return 1
+    fi
+
+    check_display || return 1
+
+    echo -e "${BLUE}Restoring layout:${RESET} ${BOLD}${profile}${RESET}"
+
+    python3 << PYEOF
+import json
+import subprocess
+
+with open("${infile}") as f:
+    data = json.load(f)
+
+if data.get("description"):
+    print(f"  \033[2m{data['description']}\033[0m")
+
+restored = 0
+skipped = 0
+
+def run_osascript(script, timeout=5):
+    """Run an AppleScript and return stdout."""
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+    return r.stdout.strip()
+
+def restore_via_se_index(app, idx, x, y, w, h):
+    """Reposition by window index via System Events."""
+    script = f'''
+        tell application "System Events"
+            if exists process "{app}" then
+                tell process "{app}"
+                    if (count of windows) >= {idx} then
+                        set position of window {idx} to {{{x}, {y}}}
+                        set size of window {idx} to {{{w}, {h}}}
+                        return "ok"
+                    end if
+                end tell
+            end if
+        end tell
+        return "not_found"
+    '''
+    return run_osascript(script)
+
+def restore_via_bounds_index(app, idx, x, y, w, h):
+    """Fallback: reposition by index via direct app scripting (Electron apps)."""
+    script = f'''
+        tell application "{app}"
+            if (count of windows) >= {idx} then
+                set bounds of window {idx} to {{{x}, {y}, {x + w}, {y + h}}}
+                return "ok_bounds"
+            end if
+        end tell
+        return "not_found"
+    '''
+    return run_osascript(script)
+
+for win in data["windows"]:
+    app = win["app"]
+    x, y = win["x"], win["y"]
+    w, h = win["w"], win["h"]
+    idx = win.get("idx", 1)
+    method = win.get("method", "se")
+
+    try:
+        if method == "bounds":
+            # App was captured via direct scripting (Electron), restore same way
+            out = restore_via_bounds_index(app, idx, x, y, w, h)
+            if out == "not_found":
+                out = restore_via_se_index(app, idx, x, y, w, h)
+        else:
+            # App was captured via System Events, restore same way
+            out = restore_via_se_index(app, idx, x, y, w, h)
+            if out == "not_found":
+                out = restore_via_bounds_index(app, idx, x, y, w, h)
+
+        if out in ("ok", "ok_bounds"):
+            restored += 1
+            print(f"  \033[0;32m✓\033[0m {app} (window {idx})")
+        else:
+            skipped += 1
+            print(f"  \033[0;31m✗\033[0m {app} — not running or fewer windows open")
+    except subprocess.TimeoutExpired:
+        skipped += 1
+        print(f"  \033[0;31m✗\033[0m {app} — timed out")
+    except Exception as e:
+        skipped += 1
+        print(f"  \033[0;31m✗\033[0m {app} — {e}")
+
+print(f"\n  \033[0;32m{restored} restored\033[0m", end="")
+if skipped:
+    print(f", \033[0;31m{skipped} skipped\033[0m")
+else:
+    print()
+
+# Hide apps that are not part of this profile
+profile_apps = set(w["app"] for w in data["windows"])
+# System apps we should never hide
+never_hide = {"Finder", "SystemUIServer", "Control Center", "Dock", "WindowManager", "Notification Center"}
+
+# Get all visible processes
+try:
+    result = subprocess.run(
+        ["osascript", "-e",
+         'tell application "System Events" to get name of every process whose visible is true'],
+        capture_output=True, text=True, timeout=5
+    )
+    visible_apps = [a.strip() for a in result.stdout.strip().split(",") if a.strip()]
+except Exception:
+    visible_apps = []
+
+hidden = []
+for app_name in visible_apps:
+    if app_name in profile_apps or app_name in never_hide:
+        continue
+    try:
+        script = f'tell application "System Events" to set visible of process "{app_name}" to false'
+        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3)
+        hidden.append(app_name)
+    except Exception:
+        pass
+
+if hidden:
+    hidden_list = ", ".join(hidden)
+    print(f"  \033[2mHidden: {hidden_list}\033[0m")
+PYEOF
+}
+
+cmd_list() {
+    echo -e "${BOLD}Saved profiles:${RESET}"
+    echo ""
+
+    local found=0
+    for f in "$LAYOUT_DIR"/*.json; do
+        [[ -f "$f" ]] || continue
+        found=1
+
+        _KONTOR_FILE="$f" python3 << 'PYLIST'
+import json, os
+
+with open(os.environ['_KONTOR_FILE']) as fh:
+    d = json.load(fh)
+
+name = d.get('profile', 'unknown')
+desc = d.get('description', '')
+count = d.get('windowCount', '?')
+apps = d.get('apps', [])
+saved = d.get('savedAt', '?')[:16].replace('T', ' ')
+
+print(f'  \033[1m{name}\033[0m  \033[2m({count} windows, saved {saved})\033[0m')
+if desc:
+    print(f'    {desc}')
+if apps:
+    app_list = ", ".join(apps)
+    print(f'    \033[0;36mApps:\033[0m {app_list}')
+print()
+PYLIST
+    done
+
+    if [[ $found -eq 0 ]]; then
+        echo -e "  ${DIM}No profiles saved yet.${RESET}"
+        echo -e "  Run ${CYAN}kontor save <name>${RESET} to create one."
+    fi
+}
+
+cmd_rm() {
+    local profile="${1:-}"
+    if [[ -z "$profile" ]]; then
+        echo -e "${RED}error:${RESET} Profile name required."
+        echo -e "  Usage: ${CYAN}kontor rm <profile>${RESET}"
+        return 1
+    fi
+
+    local target="$LAYOUT_DIR/${profile}.json"
+    if [[ ! -f "$target" ]]; then
+        echo -e "${RED}error:${RESET} Profile '${profile}' not found."
+        return 1
+    fi
+
+    rm "$target"
+    echo -e "${GREEN}Deleted profile:${RESET} ${profile}"
+}
+
+cmd_rename() {
+    local old="${1:-}"
+    local new="${2:-}"
+    if [[ -z "$old" || -z "$new" ]]; then
+        echo -e "${RED}error:${RESET} Both old and new names required."
+        echo -e "  Usage: ${CYAN}kontor rename <old> <new>${RESET}"
+        return 1
+    fi
+
+    local old_file="$LAYOUT_DIR/${old}.json"
+    local new_file="$LAYOUT_DIR/${new}.json"
+
+    if [[ ! -f "$old_file" ]]; then
+        echo -e "${RED}error:${RESET} Profile '${old}' not found."
+        return 1
+    fi
+    if [[ -f "$new_file" ]]; then
+        echo -e "${RED}error:${RESET} Profile '${new}' already exists."
+        return 1
+    fi
+
+    # Update the profile name inside the JSON
+    python3 -c "
+import json
+with open('${old_file}') as f:
+    d = json.load(f)
+d['profile'] = '${new}'
+with open('${new_file}', 'w') as f:
+    json.dump(d, f, indent=2)
+"
+    rm "$old_file"
+    echo -e "${GREEN}Renamed:${RESET} ${old} → ${new}"
+}
+
+cmd_edit() {
+    local profile="${1:-}"
+    if [[ -z "$profile" ]]; then
+        echo -e "${RED}error:${RESET} Profile name required."
+        echo -e "  Usage: ${CYAN}kontor edit <profile>${RESET}"
+        return 1
+    fi
+
+    local target="$LAYOUT_DIR/${profile}.json"
+    if [[ ! -f "$target" ]]; then
+        echo -e "${RED}error:${RESET} Profile '${profile}' not found."
+        return 1
+    fi
+
+    "${EDITOR:-vi}" "$target"
+}
+
+cmd_current() {
+    echo -e "${BOLD}Current window positions:${RESET}"
+    echo ""
+
+    local windows_json
+    windows_json=$(capture_windows_json)
+
+    _KONTOR_WINDOWS="$windows_json" python3 << 'PYCURRENT'
+import json, os
+
+windows = json.loads(os.environ['_KONTOR_WINDOWS'])
+apps = {}
+for w in windows:
+    apps.setdefault(w['app'], []).append(w)
+
+for app in sorted(apps):
+    wins = apps[app]
+    for w in wins:
+        title = w.get('title', '')
+        label = f' — "{title[:60]}"' if title else ''
+        print(f'  \033[1m{app}\033[0m{label}')
+        print(f'    \033[2mpos=({w["x"]}, {w["y"]})  size=({w["w"]}x{w["h"]})\033[0m')
+print(f'\n  {len(windows)} windows total')
+PYCURRENT
+}
+
+cmd_displays() {
+    echo -e "${BOLD}Connected displays:${RESET}"
+    echo ""
+    system_profiler SPDisplaysDataType 2>/dev/null \
+        | grep -E '(Display Type|Resolution|Model|Name|Vendor|Serial|Main Display|Connection Type|Manufacturer)' \
+        | sed 's/^ */  /'
+    echo ""
+    echo -e "  ${DIM}Full output (for debugging):${RESET}"
+    system_profiler SPDisplaysDataType 2>/dev/null | sed 's/^/  /'
+    echo ""
+    echo -e "Lock kontor to a specific display:"
+    echo -e "  ${CYAN}export KONTOR_DISPLAY=\"YourModelName\"${RESET}"
+    echo -e "  ${DIM}(add to ~/.zshrc to persist)${RESET}"
+}
+
+cmd_help() {
+    cat << 'HELPEOF'
+
+  kontor — Save and restore macOS window layouts
+
+  Usage:
+    kontor save <profile> [description]   Save current window layout
+    kontor <profile>                      Restore a saved layout
+    kontor list                           List all saved profiles
+    kontor rm <profile>                   Delete a profile
+    kontor rename <old> <new>             Rename a profile
+    kontor edit <profile>                 Open profile in $EDITOR
+    kontor current                        Show current window positions
+    kontor displays                       Show connected displays
+    kontor help                           Show this message
+
+  Environment:
+    KONTOR_DISPLAY    Lock restore to a specific display model name
+                      (run `kontor displays` to find yours)
+
+  Examples:
+    kontor save code "IDE + terminal + browser"
+    kontor code                           # restore it
+    kontor save writing "Focused writing"
+    kontor list                           # see all profiles
+    kontor rm old-setup                   # clean up
+
+  Config: ~/.config/kontor/
+
+HELPEOF
+}
+
+# ─── Main router ──────────────────────────────────────────────────────────────
+
+main() {
+    local cmd="${1:-help}"
+
+    case "$cmd" in
+        save)     shift; cmd_save "$@" ;;
+        list)     cmd_list ;;
+        rm)       shift; cmd_rm "$@" ;;
+        rename)   shift; cmd_rename "$@" ;;
+        edit)     shift; cmd_edit "$@" ;;
+        current)  cmd_current ;;
+        displays) cmd_displays ;;
+        help|--help|-h) cmd_help ;;
+        -*)
+            echo -e "${RED}Unknown flag:${RESET} $cmd"
+            echo -e "Run ${CYAN}kontor help${RESET} for usage."
+            exit 1
+            ;;
+        *)
+            # Any other argument = profile name to restore
+            cmd_restore "$cmd"
+            ;;
+    esac
+}
+
+main "$@"
