@@ -1,0 +1,57 @@
+name: release
+
+# Pushing a tag vX.Y.Z publishes a GitHub release for it, with kontor,
+# install.sh and their SHA-256 checksums, once the CI checks pass on the tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag matches KONTOR_VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^KONTOR_VERSION="\(.*\)"$/\1/p' kontor)"
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error file=kontor::Tag $TAG doesn't match KONTOR_VERSION=\"$version\" in kontor"
+            exit 1
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          sha256sum kontor install.sh > SHA256SUMS
+          sum="$(awk '$2 == "kontor" { print $1 }' SHA256SUMS)"
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "Install this release, checking that kontor has the checksum below:"
+            echo
+            echo '```bash'
+            echo "curl -fsSL https://raw.githubusercontent.com/$REPO/$TAG/install.sh | KONTOR_REF=$TAG KONTOR_SHA256=$sum bash"
+            echo '```'
+            echo
+            echo "SHA-256 of kontor: \`$sum\`"
+          } > "$notes"
+          gh release create "$TAG" kontor install.sh SHA256SUMS \
+            --repo "$REPO" --title "kontor $TAG" --notes-file "$notes" --verify-tag

@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The release workflow runs these checks before it publishes a tag.
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run still going for it. Every other
+# run gets a group of its own, so runs on main and for releases always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # macOS, so the checks use the bash, Python and osacompile kontor runs with.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Syntax check with the system bash
+        run: /bin/bash -n kontor install.sh
+
+      - name: shellcheck
+        run: |
+          command -v shellcheck >/dev/null || brew install shellcheck
+          shellcheck kontor install.sh
+
+      - name: Compile the embedded Python and JavaScript
+        run: |
+          /usr/bin/python3 -I - <<'EOF'
+          import os, re, subprocess, sys
+
+          lines = open("kontor").read().split("\n")
+          tmp = os.environ["RUNNER_TEMP"]
+          found = failed = 0
+          i = 0
+          while i < len(lines):
+              m = re.search(r"\b(python3|osascript -l JavaScript) << '(\w+)'", lines[i])
+              i += 1
+              if not m:
+                  continue
+              lang, mark = m.groups()
+              start = i
+              while i < len(lines) and lines[i] != mark:
+                  i += 1
+              path = os.path.join(tmp, mark + (".py" if lang == "python3" else ".js"))
+              with open(path, "w") as fh:
+                  fh.write("\n".join(lines[start:i]) + "\n")
+              # /usr/bin/python3 is the oldest Python kontor runs with on a Mac.
+              cmd = (["/usr/bin/python3", "-I", "-m", "py_compile", path] if lang == "python3"
+                     else ["osacompile", "-l", "JavaScript", "-o", path + ".scpt", path])
+              found += 1
+              if subprocess.run(cmd).returncode:
+                  failed += 1
+                  print(f"::error file=kontor,line={start}::{mark} does not compile")
+          print(f"{found} embedded scripts checked, {failed} failed")
+          sys.exit(1 if failed or not found else 0)
+          EOF
+
+      - name: Unit tests
+        run: /usr/bin/python3 -I tests/test_kontor.py

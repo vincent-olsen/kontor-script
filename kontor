@@ -3,24 +3,35 @@
 #
 # Usage:
 #   kontor save <profile> [description]   Save current window layout
-#   kontor <profile>                      Restore a saved layout
+#   kontor <profile> [--force]            Restore a saved layout
 #   kontor list                           List all saved profiles
 #   kontor rm <profile>                   Delete a saved profile
-#   kontor rename <old> <new>             Rename a profile
-#   kontor edit <profile>                 Open profile JSON in $EDITOR
+#   kontor rename <profile> <new-name>    Rename a profile
+#   kontor edit <profile>                 Open profile JSON in $VISUAL or $EDITOR
 #   kontor current                        Show current window positions (no save)
 #   kontor displays                       Show connected displays
+#   kontor doctor                         Check permissions and dependencies
+#   kontor version                        Print the version
 #   kontor help                           Show this help message
+#
+# https://github.com/vincent-olsen/kontor-script
 
 set -euo pipefail
+
+KONTOR_VERSION="1.0.0"
 
 LAYOUT_DIR="$HOME/.config/kontor"
 mkdir -p "$LAYOUT_DIR"
 
-# Display guard — set KONTOR_DISPLAY to lock restore to a specific monitor
-# Run `kontor displays` to find the model name, then:
-#   export KONTOR_DISPLAY="DELL U2723QE"   (or whatever yours reports)
+# Display guard. Each profile records the external displays that were connected
+# when it was saved, and restore refuses to run unless they are connected again.
+# KONTOR_DISPLAY overrides that: when set, restore only requires a connected
+# display whose name contains this value, or an external display whose serial
+# number, product id or resolution does (see `kontor displays`).
 TARGET_DISPLAY="${KONTOR_DISPLAY:-}"
+
+# Subcommands; a profile with one of these names could never be restored.
+RESERVED_NAMES=" save list rm rename edit current displays doctor version help restore "
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
 RED='\033[0;31m'
@@ -34,17 +45,133 @@ RESET='\033[0m'
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-check_display() {
-    if [[ -z "$TARGET_DISPLAY" ]]; then
-        return 0
-    fi
-    if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "$TARGET_DISPLAY"; then
-        return 0
-    else
-        echo -e "${RED}error:${RESET} Display '${TARGET_DISPLAY}' is not connected."
-        echo -e "       Run ${CYAN}kontor displays${RESET} to see what's available."
+# Profile names become file names. A name that refers to an existing profile
+# only has to stay inside the profile folder, which blocks path traversal
+# (`kontor rm ../x`); profiles saved with spaces or non-ASCII letters can still
+# be restored, removed and renamed.
+validate_profile_name() {
+    local name="$1"
+    if [[ -z "$name" || "$name" == */* || "$name" == [.-]* ]]; then
+        echo -e "${RED}error:${RESET} Invalid profile name '${name}'."
         return 1
     fi
+}
+
+# New names are kept to a safe character set, which also avoids quoting
+# surprises, and can't be a subcommand.
+validate_new_profile_name() {
+    local name="$1"
+    if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        echo -e "${RED}error:${RESET} Invalid profile name '${name}'."
+        echo -e "       Use letters, digits, '.', '_' and '-', starting with a letter or digit."
+        return 1
+    fi
+    if [[ "$RESERVED_NAMES" == *" $name "* ]]; then
+        echo -e "${RED}error:${RESET} '${name}' is a kontor command and can't be used as a profile name."
+        return 1
+    fi
+}
+
+# Print one line per connected display:
+#   <name> TAB <builtin|external> TAB <main|-> TAB <resolution>
+list_displays() {
+    system_profiler SPDisplaysDataType -json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for gpu in data.get("SPDisplaysDataType", []):
+    for d in gpu.get("spdisplays_ndrvs", []):
+        builtin = (d.get("spdisplays_connection_type") == "spdisplays_internal"
+                   or "built-in" in d.get("spdisplays_display_type", "")
+                   or d.get("_name") == "Color LCD")
+        name = d.get("_name") or "Unknown display"
+        main = "main" if d.get("spdisplays_main") == "spdisplays_yes" else "-"
+        res = d.get("_spdisplays_resolution") or d.get("spdisplays_resolution") or ""
+        print("\t".join([name, "builtin" if builtin else "external", main, res]))
+' || true
+}
+
+# Refuse to restore when the displays the profile was saved on are missing,
+# so an unplugged monitor doesn't send windows off-screen.
+check_display() {
+    local infile="$1" profile="$2"
+    _KONTOR_INFILE="$infile" \
+    _KONTOR_PROFILE="$profile" \
+    _KONTOR_CONNECTED="$(list_displays | cut -f1)" \
+    _KONTOR_OVERRIDE="$TARGET_DISPLAY" \
+    python3 << 'PYCHECK'
+import json, os, subprocess, sys
+from collections import Counter
+
+connected = [l for l in os.environ["_KONTOR_CONNECTED"].splitlines() if l]
+have = Counter(c.lower() for c in connected)
+override = os.environ["_KONTOR_OVERRIDE"]
+profile = os.environ["_KONTOR_PROFILE"]
+
+def in_display_details(value):
+    """KONTOR_DISPLAY may hold another field of an external display (product
+    or vendor id, serial, resolution) as `system_profiler SPDisplaysDataType
+    -json` reports it. Only external displays' values count: the built-in
+    panel's details and the field names would match with the external display
+    unplugged."""
+    value = value.lower()
+    try:
+        out = subprocess.run(["system_profiler", "SPDisplaysDataType", "-json"],
+                             capture_output=True, text=True, timeout=30).stdout
+        data = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    for gpu in data.get("SPDisplaysDataType", []):
+        for d in gpu.get("spdisplays_ndrvs", []):
+            # Same built-in test as list_displays.
+            if (d.get("spdisplays_connection_type") == "spdisplays_internal"
+                    or "built-in" in d.get("spdisplays_display_type", "")
+                    or d.get("_name") == "Color LCD"):
+                continue
+            # Values like "spdisplays_yes" are flags, not fields of the display.
+            if any(isinstance(v, str) and not v.startswith("spdisplays_")
+                   and value in v.lower() for v in d.values()):
+                return True
+    return False
+
+def matches(value):
+    """Part of a connected display's name, or of another of its fields."""
+    return any(value.lower() in c for c in have) or in_display_details(value)
+
+if override:
+    if matches(override):
+        sys.exit(0)
+    missing = [override]
+    source = "KONTOR_DISPLAY"
+else:
+    with open(os.environ["_KONTOR_INFILE"]) as f:
+        data = json.load(f)
+    required = data.get("displays")
+    if required is None:
+        # A profile without "displays" may name a single display in "display",
+        # taken from KONTOR_DISPLAY at save time. Match it the way
+        # KONTOR_DISPLAY is matched.
+        single = data.get("display") or ""
+        if not single or matches(single):
+            sys.exit(0)
+        missing = [single]
+    else:
+        need = Counter(r.lower() for r in required)
+        missing = [r for r in required if have[r.lower()] < need[r.lower()]]
+        missing = list(dict.fromkeys(missing))
+        if not missing:
+            sys.exit(0)
+    source = "this profile"
+
+red, cyan, dim, reset = "\033[0;31m", "\033[0;36m", "\033[2m", "\033[0m"
+names = ", ".join(f"'{m}'" for m in missing)
+print(f"{red}error:{reset} Display {names} (required by {source}) is not connected.")
+print(f"       {dim}Connected: {', '.join(connected) or 'none detected'}{reset}")
+print(f"       Run {cyan}kontor restore {profile} --force{reset} to restore anyway.")
+sys.exit(1)
+PYCHECK
 }
 
 # Capture all visible windows using a two-pass approach:
@@ -54,21 +181,42 @@ check_display() {
 capture_windows_json() {
     osascript -l JavaScript << 'JXAEOF'
 const se = Application("System Events");
-const procs = se.processes.whose({visible: true})();
+// Read the pids of the visible processes once, then address each process by
+// pid. A name resolves to the first of same-named processes (e.g. two "Claude"
+// clones), and an index into a whose() collection is resolved again on every
+// property read, so a process that appears, quits or hides during capture
+// would shift later reads onto its neighbour.
+const procPids = se.processes.whose({visible: true}).unixId();
+const nProc = procPids.length;
 const windows = [];
 const capturedApps = new Set();
+// Bundle paths and ids that already have captured windows. Apple Events sent
+// to a bundle reach one of its running copies, so pass 2 must not ask a bundle
+// again for another copy: it would record the first copy's windows twice.
+const capturedBundles = new Set();
+const markCaptured = (path, id) => {
+    if (path) capturedBundles.add(path);
+    if (id) capturedBundles.add(id);
+};
 
-// Pass 1: System Events (reliable for native & most apps)
-// Only capture apps that are not hidden (frontmost or actively shown)
-for (const proc of procs) {
-    const appName = proc.name();
-    // Skip apps that are hidden (Cmd+H)
-    try { if (proc.visible() === false) continue; } catch(e) {}
+// Pass 1: System Events (reliable for native & most apps).
+// Record the app bundle path per process — it's the only stable discriminator
+// between copies of one app that share a name AND a bundle id (e.g. Work.app
+// and Personal.app duplicated from the same app report the same name and id).
+for (let pi = 0; pi < nProc; pi++) {
+    const pid = procPids[pi];
+    const proc = se.processes.whose({unixId: pid})[0];
+    let appName = "", appPath = "", bundleId = "";
+    try { if (proc.visible() === false) continue; } catch(e) { continue; }
+    try { appName = proc.name(); } catch(e) {}
+    try { appPath = proc.file.posixPath(); } catch(e) {}
+    try { bundleId = proc.bundleIdentifier(); } catch(e) {}
     let winIdx = 0;
     try {
         const wins = proc.windows();
-        for (const win of wins) {
+        for (let wi = 0; wi < wins.length; wi++) {
             try {
+                const win = wins[wi];
                 const pos = win.position();
                 const sz = win.size();
                 const title = win.name();
@@ -76,6 +224,9 @@ for (const proc of procs) {
                     winIdx++;
                     windows.push({
                         app: appName,
+                        appPath: appPath,
+                        bundleId: bundleId,
+                        pid: pid,
                         title: title || "",
                         idx: winIdx,
                         method: "se",
@@ -84,24 +235,36 @@ for (const proc of procs) {
                         w: sz[0],
                         h: sz[1]
                     });
-                    capturedApps.add(appName);
+                    capturedApps.add(pid);
+                    markCaptured(appPath, bundleId);
                 }
             } catch(e) {}
         }
     } catch(e) {}
 }
 
-// Pass 2: Direct app scripting for apps SE missed (Electron apps)
-// These apps expose bounds via the Standard Suite scripting interface
-const skipDirect = new Set(["Finder"]);  // Finder always visible but often irrelevant
+// Pass 2: Direct app scripting for processes System Events missed entirely.
+// Addressed by bundle path, and only for a bundle that has no captured windows
+// yet: a second copy of a bundle can't be told apart from the first this way.
+const skipDirect = new Set(["Finder"]);
 
-for (const proc of procs) {
-    const appName = proc.name();
-    if (capturedApps.has(appName) || skipDirect.has(appName)) continue;
-    // Skip hidden apps
-    try { if (proc.visible() === false) continue; } catch(e) {}
+for (let pi = 0; pi < nProc; pi++) {
+    const pid = procPids[pi];
+    const proc = se.processes.whose({unixId: pid})[0];
+    let appName = "", appPath = "", bundleId = "";
+    try { if (proc.visible() === false) continue; } catch(e) { continue; }
+    try { appName = proc.name(); } catch(e) {}
+    if (capturedApps.has(pid) || skipDirect.has(appName)) continue;
+    try { appPath = proc.file.posixPath(); } catch(e) {}
+    try { bundleId = proc.bundleIdentifier(); } catch(e) {}
+    if ((appPath && capturedBundles.has(appPath))
+            || (bundleId && capturedBundles.has(bundleId))) {
+        console.log("warning: can't read the windows of " + appName + " (" + (appPath || "pid " + pid)
+            + ") apart from another running copy of the same app; they were left out");
+        continue;
+    }
     try {
-        const app = Application(appName);
+        const app = Application(appPath || appName);
         const wins = app.windows();
         for (let i = 0; i < wins.length; i++) {
             try {
@@ -113,12 +276,58 @@ for (const proc of procs) {
                 const x = b.x !== undefined ? b.x : (b.left || 0);
                 const y = b.y !== undefined ? b.y : (b.top || 0);
                 if (w > 50 && h > 50) {
-                    windows.push({ app: appName, title, x, y, w, h, idx: i + 1, method: "bounds" });
-                    capturedApps.add(appName);
+                    windows.push({ app: appName, appPath, bundleId, pid, title, x, y, w, h, idx: i + 1, method: "bounds" });
+                    markCaptured(appPath, bundleId);
                 }
             } catch(e) {}
         }
     } catch(e) {}
+}
+
+// Global front-to-back stacking order (z). System Events cannot report
+// cross-application window order, so read it from the CoreGraphics window
+// list (index 0 = frontmost) and attach a z to each captured window by
+// matching owner pid + nearest on-screen position, one to one.
+try {
+    ObjC.import('Foundation');
+    ObjC.import('CoreGraphics');
+    ObjC.bindFunction('CGWindowListCopyWindowInfo', ['id', ['unsigned int', 'unsigned int']]);
+    // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+    const info = $.CGWindowListCopyWindowInfo(1 | 16, 0);
+    const cg = [];
+    const nCG = info.count;
+    let zc = 0;
+    for (let i = 0; i < nCG; i++) {
+        const wq = info.objectAtIndex(i);
+        const layer = ObjC.unwrap(wq.objectForKey('kCGWindowLayer'));
+        if (layer !== 0) continue;  // only normal app windows
+        const pid = ObjC.unwrap(wq.objectForKey('kCGWindowOwnerPID'));
+        const b = wq.objectForKey('kCGWindowBounds');
+        const x = ObjC.unwrap(b.objectForKey('X'));
+        const y = ObjC.unwrap(b.objectForKey('Y'));
+        cg.push({ z: zc++, pid: pid, x: x, y: y });
+    }
+    // Closest pairs first, and each CG window is used once, so two saved
+    // windows never share a z. Windows with no on-screen counterpart left
+    // (minimized, on another Space) get no z.
+    const pairs = [];
+    windows.forEach((win, wi) => {
+        if (win.pid === "" || win.pid === undefined || win.pid === null) return;
+        cg.forEach((c, ci) => {
+            if (c.pid !== win.pid) return;
+            pairs.push({ d: Math.abs(c.x - win.x) + Math.abs(c.y - win.y), wi: wi, ci: ci });
+        });
+    });
+    pairs.sort((a, b) => a.d - b.d);
+    const usedWin = new Set(), usedCG = new Set();
+    for (const p of pairs) {
+        if (usedWin.has(p.wi) || usedCG.has(p.ci)) continue;
+        usedWin.add(p.wi);
+        usedCG.add(p.ci);
+        windows[p.wi].z = cg[p.ci].z;
+    }
+} catch(e) {
+    console.log("warning: could not read window stacking order (" + e + "); restore will not reorder windows");
 }
 
 JSON.stringify(windows, null, 2);
@@ -135,37 +344,56 @@ cmd_save() {
         return 1
     fi
     shift
+    validate_new_profile_name "$profile" || return 1
     local description="${*:-}"
     local outfile="$LAYOUT_DIR/${profile}.json"
 
     echo -e "${BLUE}Saving layout:${RESET} ${BOLD}${profile}${RESET}"
 
+    local all_displays
+    all_displays="$(list_displays)"
+    if [[ -z "$all_displays" ]]; then
+        echo -e "${RED}error:${RESET} Could not list displays (system_profiler returned nothing)."
+        echo -e "       Saving now would leave the profile without a display check. Try again."
+        return 1
+    fi
+
     local windows_json
-    windows_json=$(capture_windows_json)
+    if ! windows_json=$(capture_windows_json); then
+        echo -e "${RED}error:${RESET} Could not read window positions."
+        echo -e "       Run ${CYAN}kontor doctor${RESET} to check permissions."
+        return 1
+    fi
 
     # Build the full profile JSON with metadata
     _KONTOR_WINDOWS="$windows_json" \
     _KONTOR_PROFILE="$profile" \
     _KONTOR_DESC="$description" \
-    _KONTOR_DISPLAY="$TARGET_DISPLAY" \
+    _KONTOR_DISPLAYS="$(awk -F'\t' '$2 == "external" { print $1 }' <<< "$all_displays")" \
     _KONTOR_OUTFILE="$outfile" \
-    python3 << 'PYSAVE'
-import json, os
+    python3 << 'PYSAVE' || return 1
+import json, os, sys
 from datetime import datetime
 
 windows = json.loads(os.environ['_KONTOR_WINDOWS'])
 profile_name = os.environ['_KONTOR_PROFILE']
 description = os.environ['_KONTOR_DESC']
-display = os.environ['_KONTOR_DISPLAY']
+displays = [d for d in os.environ['_KONTOR_DISPLAYS'].splitlines() if d]
 outfile = os.environ['_KONTOR_OUTFILE']
+
+if not windows:
+    print('  \033[0;31merror:\033[0m No windows found, so nothing was saved.')
+    print('         Open the apps you want in the layout, or run \033[0;36mkontor doctor\033[0m'
+          ' if they are already open.')
+    sys.exit(1)
 
 apps = sorted(set(w['app'] for w in windows))
 
 profile = {
     'profile': profile_name,
     'description': description,
-    'savedAt': datetime.now().isoformat(),
-    'display': display,
+    'savedAt': datetime.now().isoformat(timespec='seconds'),
+    'displays': displays,
     'apps': apps,
     'windowCount': len(windows),
     'windows': windows
@@ -179,8 +407,9 @@ for app in apps:
     count = sum(1 for w in windows if w['app'] == app)
     suffix = f' ({count} windows)' if count > 1 else ''
     print(f'    - {app}{suffix}')
+if displays:
+    print(f'  \033[2mRestores only while connected to: {", ".join(displays)}\033[0m')
 PYSAVE
-    [[ $? -ne 0 ]] && { echo -e "${RED}Failed to save layout${RESET}"; return 1; }
 
     if [[ -n "$description" ]]; then
         echo -e "  ${DIM}Description: ${description}${RESET}"
@@ -189,12 +418,29 @@ PYSAVE
 }
 
 cmd_restore() {
-    local profile="${1:-}"
+    local profile="" force=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            -f|--force) force=1 ;;
+            -*)
+                echo -e "${RED}error:${RESET} Unknown option '${arg}'."
+                return 1
+                ;;
+            *)
+                if [[ -n "$profile" ]]; then
+                    echo -e "${RED}error:${RESET} Unexpected argument '${arg}'. Profile names have no spaces."
+                    return 1
+                fi
+                profile="$arg"
+                ;;
+        esac
+    done
     if [[ -z "$profile" ]]; then
         echo -e "${RED}error:${RESET} Profile name required."
-        echo -e "  Usage: ${CYAN}kontor <profile>${RESET}"
+        echo -e "  Usage: ${CYAN}kontor <profile> [--force]${RESET}"
         return 1
     fi
+    validate_profile_name "$profile" || return 1
     local infile="$LAYOUT_DIR/${profile}.json"
 
     if [[ ! -f "$infile" ]]; then
@@ -203,15 +449,44 @@ cmd_restore() {
         return 1
     fi
 
-    check_display || return 1
+    # A profile with a JSON error or fields of the wrong type (e.g. after
+    # `kontor edit`) stops here, before the display check or any window moves.
+    _KONTOR_INFILE="$infile" python3 << 'PYVALID' || return 1
+import json, os, sys
+
+try:
+    with open(os.environ["_KONTOR_INFILE"]) as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    if not isinstance(data.get("windows"), list):
+        raise ValueError('"windows" is not a list')
+    displays = data.get("displays")
+    if displays is not None and not (isinstance(displays, list)
+                                     and all(isinstance(d, str) for d in displays)):
+        raise ValueError('"displays" is not a list of names')
+    if not isinstance(data.get("display", ""), str):
+        raise ValueError('"display" is not a name')
+except (OSError, ValueError) as e:
+    print(f"\033[0;31merror:\033[0m The profile can't be read: {e}.")
+    print("       Fix it with \033[0;36mkontor edit\033[0m, or save the layout again.")
+    sys.exit(1)
+PYVALID
+
+    if [[ $force -eq 0 ]]; then
+        check_display "$infile" "$profile" || return 1
+    fi
 
     echo -e "${BLUE}Restoring layout:${RESET} ${BOLD}${profile}${RESET}"
 
-    python3 << PYEOF
+    _KONTOR_INFILE="$infile" python3 << 'PYRESTORE'
 import json
+import os
+import re
 import subprocess
+from difflib import SequenceMatcher
 
-with open("${infile}") as f:
+with open(os.environ["_KONTOR_INFILE"]) as f:
     data = json.load(f)
 
 if data.get("description"):
@@ -220,73 +495,474 @@ if data.get("description"):
 restored = 0
 skipped = 0
 
-def run_osascript(script, timeout=5):
-    """Run an AppleScript and return stdout."""
-    r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
-    return r.stdout.strip()
-
-def restore_via_se_index(app, idx, x, y, w, h):
-    """Reposition by window index via System Events."""
-    script = f'''
-        tell application "System Events"
-            if exists process "{app}" then
-                tell process "{app}"
-                    if (count of windows) >= {idx} then
-                        set position of window {idx} to {{{x}, {y}}}
-                        set size of window {idx} to {{{w}, {h}}}
-                        return "ok"
-                    end if
-                end tell
-            end if
-        end tell
-        return "not_found"
-    '''
-    return run_osascript(script)
-
-def restore_via_bounds_index(app, idx, x, y, w, h):
-    """Fallback: reposition by index via direct app scripting (Electron apps)."""
-    script = f'''
-        tell application "{app}"
-            if (count of windows) >= {idx} then
-                set bounds of window {idx} to {{{x}, {y}, {x + w}, {y + h}}}
-                return "ok_bounds"
-            end if
-        end tell
-        return "not_found"
-    '''
-    return run_osascript(script)
-
-for win in data["windows"]:
-    app = win["app"]
-    x, y = win["x"], win["y"]
-    w, h = win["w"], win["h"]
-    idx = win.get("idx", 1)
-    method = win.get("method", "se")
-
+def run_osascript(script, timeout=6, lang="AppleScript"):
+    """Run an AppleScript (or JXA with lang="JavaScript") and return (stdout, stderr)."""
     try:
-        if method == "bounds":
-            # App was captured via direct scripting (Electron), restore same way
-            out = restore_via_bounds_index(app, idx, x, y, w, h)
-            if out == "not_found":
-                out = restore_via_se_index(app, idx, x, y, w, h)
-        else:
-            # App was captured via System Events, restore same way
-            out = restore_via_se_index(app, idx, x, y, w, h)
-            if out == "not_found":
-                out = restore_via_bounds_index(app, idx, x, y, w, h)
+        r = subprocess.run(["osascript", "-l", lang, "-e", script],
+                            capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip(), r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return "", "timeout"
 
-        if out in ("ok", "ok_bounds"):
-            restored += 1
-            print(f"  \033[0;32m✓\033[0m {app} (window {idx})")
+def esc(s):
+    """Escape a string for embedding inside an AppleScript double-quoted literal."""
+    return (s or "").replace("\\", "\\\\").replace('"', '\\"')
+
+def norm(t):
+    """Normalize a window title for comparison."""
+    return re.sub(r"\s+", " ", (t or "")).strip().lower()
+
+# ─── Process table ──────────────────────────────────────────────────────────
+# Foreground processes with pid, name, app bundle path and whether the app is
+# hidden. The path is the only thing that tells same-named / same-bundle-id
+# copies of one app apart.
+#
+# Read from NSWorkspace rather than System Events: it answers in-process with no
+# per-property Apple Events, so it stays fast when slow-to-respond apps
+# (Electron, Docker) are running. Regular (0) and accessory (1) activation
+# policies are both listed: capture saves windows of agent apps (LSUIElement,
+# or apps like Docker Desktop that switch policy) too, so restore must find
+# them. Only regular apps are hidden. The executable name is used as
+# the process name because it is what System Events reports — and what saved
+# profiles store — e.g. "MSTeams" where the localized name is "Microsoft Teams".
+
+def process_table():
+    script = '''
+        ObjC.import("AppKit");
+        const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+        const out = [];
+        for (let i = 0; i < apps.count; i++) {
+            const a = apps.objectAtIndex(i);
+            const policy = Number(a.activationPolicy);
+            if (policy !== 0 && policy !== 1) continue;
+            const ex = a.executableURL;
+            const url = a.bundleURL;
+            const name = ex.isNil() ? ObjC.unwrap(a.localizedName) : ObjC.unwrap(ex.lastPathComponent);
+            const path = url.isNil() ? "" : ObjC.unwrap(url.path);
+            const lname = a.localizedName.isNil() ? "" : ObjC.unwrap(a.localizedName);
+            const bid = a.bundleIdentifier.isNil() ? "" : ObjC.unwrap(a.bundleIdentifier);
+            out.push([a.processIdentifier, name, path, a.hidden ? 1 : 0, lname, policy, bid].join("\\t"));
+        }
+        out.join("\\n");
+    '''
+    out, err = run_osascript(script, lang="JavaScript")
+    if not out:
+        reason = "timed out" if err == "timeout" else (err or "returned no processes")
+        print(f"  \033[0;31merror:\033[0m process lookup {reason}; nothing restored")
+        raise SystemExit(1)
+    procs = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        pid, name = parts[0], parts[1]
+        path = parts[2] if len(parts) > 2 else ""
+        hidden = len(parts) > 3 and parts[3] == "1"
+        lname = parts[4] if len(parts) > 4 else ""
+        regular = parts[5] == "0" if len(parts) > 5 else True
+        bundle = parts[6] if len(parts) > 6 else ""
+        try:
+            procs.append({"pid": int(pid), "name": name, "lname": lname,
+                          "path": path, "hidden": hidden, "regular": regular,
+                          "bundle": bundle})
+        except ValueError:
+            pass
+    return procs
+
+def resolve_pids(app, path, table, sibling_paths=(), claimed=()):
+    """Map a saved (app, path) group to the live pids that should receive its
+    windows. Returns a list of pids (possibly empty). sibling_paths are the
+    paths of the profile's other copies of this app; claimed are the pids
+    earlier groups already took."""
+    # The saved name is what System Events reported, which can be the executable
+    # name or the localized name (VS Code: executable "Electron", SE name "Code").
+    cands = [p for p in table if app in (p["name"], p["lname"])]
+    if not cands and path:
+        cands = [p for p in table if p["path"] == path]
+    if not cands:
+        return []
+    if path:
+        # Every live process at that path gets the group's windows: `open -n`
+        # runs several from one bundle, and capture saved them as one group.
+        m = [p for p in cands if p["path"] == path]
+        if m:
+            return [p["pid"] for p in m if p["pid"] not in claimed]
+        # Path recorded but no live process matches it. If it's the only
+        # instance of this app and no other saved copy claims it, assume it
+        # moved; otherwise the specific clone simply isn't running. Helper
+        # processes inside a candidate's bundle aren't other copies, though
+        # they can share its localized name (Dia's "Browser Helper" says "Dia").
+        copies = [p for p in cands
+                  if not any(q is not p and q["path"]
+                             and p["path"].startswith(q["path"] + "/") for q in cands)]
+        if (len(copies) == 1 and copies[0]["path"] not in sibling_paths
+                and copies[0]["pid"] not in claimed):
+            return [copies[0]["pid"]]
+        return []
+    # No path recorded (profile saved before per-clone tracking): spread the
+    # group's windows across every live instance of this app, so multiple
+    # same-named copies each get placed instead of only the first. Pids an
+    # earlier group took stay with that group.
+    return [p["pid"] for p in cands if p["pid"] not in claimed]
+
+def texpr(target):
+    """AppleScript expression selecting the target process."""
+    kind, val = target
+    if kind == "pid":
+        return f"(first process whose unix id is {val})"
+    return f'process "{esc(val)}"'
+
+# ─── Live window enumeration ────────────────────────────────────────────────
+
+def live_windows_se(target):
+    script = f'''
+        tell application "System Events" to tell {texpr(target)}
+            set out to ""
+            set n to count of windows
+            repeat with i from 1 to n
+                set wt to ""
+                set ww to 0
+                set wh to 0
+                try
+                    set wt to name of window i
+                end try
+                if wt is missing value then set wt to ""
+                try
+                    set sz to size of window i
+                    set ww to item 1 of sz
+                    set wh to item 2 of sz
+                end try
+                set out to out & i & tab & ww & tab & wh & tab & wt & linefeed
+            end repeat
+            return out
+        end tell
+    '''
+    out, _ = run_osascript(script)
+    return _parse_live(out, 0)
+
+def live_windows_bounds(app):
+    a = esc(app)
+    script = f'''
+        tell application "{a}"
+            set out to ""
+            set n to count of windows
+            repeat with i from 1 to n
+                set wt to ""
+                set ww to 0
+                set wh to 0
+                try
+                    set wt to name of window i
+                end try
+                if wt is missing value then set wt to ""
+                try
+                    set b to bounds of window i
+                    set ww to (item 3 of b) - (item 1 of b)
+                    set wh to (item 4 of b) - (item 2 of b)
+                end try
+                set out to out & i & tab & ww & tab & wh & tab & wt & linefeed
+            end repeat
+            return out
+        end tell
+    '''
+    out, _ = run_osascript(script)
+    return _parse_live(out, 50)
+
+def _parse_live(out, min_size):
+    """Parse 'idx TAB width TAB height TAB title' lines into (count, windows):
+    how many windows the app lists, and the (idx, title, w, h) of those larger
+    than min_size both ways. That is the same cut capture makes, so helper
+    windows that save never recorded are neither matched nor resized."""
+    count = 0
+    live = []
+    for line in out.splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) < 3:
+            continue
+        try:
+            idx = int(parts[0])
+            w, h = (float(v.replace(",", ".")) for v in parts[1:3])
+        except ValueError:
+            continue
+        count = max(count, idx)
+        if w > min_size and h > min_size:
+            live.append((idx, parts[3] if len(parts) > 3 else "", w, h))
+    return count, live
+
+def gather_live(pids, app):
+    """Enumerate live windows across every target pid, tagging each with the
+    pid that owns it and how it was found ("se" or "bounds"), so placement can
+    address the exact process and window. Records each pid's System Events
+    window count in se_order for bring(). When System Events sees no windows,
+    the app's own scripting is tried, whatever method saved the profile: both
+    listing and placing then use app-scripting indices. An empty app means
+    the app's own scripting can't reach this process, so it isn't tried."""
+    live = []
+    for pid in pids:
+        count, ws = live_windows_se(("pid", pid))
+        se_order[pid] = list(range(1, count + 1))
+        via = "se"
+        if not ws and len(pids) == 1 and app:
+            _, ws = live_windows_bounds(app)
+            via = "bounds"
+        for idx, title, w, h in ws:
+            live.append({"pid": pid, "idx": idx, "title": title, "via": via,
+                         "w": w, "h": h})
+    return live
+
+# ─── Placement ──────────────────────────────────────────────────────────────
+
+def set_se(target, idx, x, y, w, h, retries=2):
+    """Set position/size via System Events, verifying and retrying (Arc/Electron
+    frequently ignore the first attempt). No AXRaise between attempts: raising
+    reorders the app's window list, so idx would then name another window."""
+    placed = False
+    for _ in range(retries + 1):
+        script = f'''
+            tell application "System Events" to tell {texpr(target)}
+                if (count of windows) < {idx} then return "no"
+                set position of window {idx} to {{{x}, {y}}}
+                set size of window {idx} to {{{w}, {h}}}
+                set p to position of window {idx}
+                return (item 1 of p as string) & "," & (item 2 of p as string)
+            end tell
+        '''
+        out, _ = run_osascript(script)
+        if out in ("no", ""):
+            return placed
+        placed = True
+        try:
+            px, py = (int(float(v)) for v in out.split(","))
+            if abs(px - x) <= 8 and abs(py - y) <= 8:
+                return True
+        except (ValueError, TypeError):
+            return True
+    return placed
+
+def set_bounds(app, idx, x, y, w, h):
+    """Set bounds via direct app scripting (Electron apps that expose it)."""
+    a = esc(app)
+    script = f'''
+        tell application "{a}"
+            if (count of windows) < {idx} then return "no"
+            set bounds of window {idx} to {{{x}, {y}, {x + w}, {y + h}}}
+            return "ok"
+        end tell
+    '''
+    out, _ = run_osascript(script)
+    return out == "ok"
+
+def place(target, app, via, idx, x, y, w, h):
+    # Windows found through the app's own scripting only have an index there.
+    if via == "bounds":
+        return set_bounds(app, idx, x, y, w, h)
+    # A pid target is the only way to hit a specific clone. No bounds fallback
+    # here: System Events indices and app-scripting indices name different
+    # windows, and `tell application` can't address a specific clone.
+    return set_se(target, idx, x, y, w, h)
+
+# Each pid's System Events window indices, front to back, as bring() leaves
+# them. AXRaise moves a window to the front of its app's list, so a window's
+# current index is looked up here instead of reusing the enumerated one.
+se_order = {}
+
+def bring(pid, idx, via):
+    """Raise a specific window to the front of its app. Called back-to-front
+    to rebuild each app's window order."""
+    tgt = ("pid", pid)
+    order = se_order.get(pid, [])
+    if via == "se" and idx in order:
+        run_osascript(f'tell application "System Events" to tell {texpr(tgt)} '
+                      f'to perform action "AXRaise" of window {order.index(idx) + 1}')
+        order.remove(idx)
+        order.insert(0, idx)
+
+def activate(pid):
+    """Bring an app forward, which raises all of its windows together."""
+    run_osascript(f'tell application "System Events" to tell {texpr(("pid", pid))} '
+                  f'to set frontmost to true')
+
+# ─── Group saved windows by (app, path) so clones stay distinct ─────────────
+
+groups = []
+index = {}
+# What restore leaves visible besides the processes it places windows for:
+# copies at a bundle path the profile saved, and every process named like an
+# app the profile saved without telling its copies apart (see keep_visible).
+profile_paths, loose_names = set(), set()
+for w in data["windows"]:
+    # A hand-edited window must still be an object with an app name: the name
+    # picks the process, and another type would crash the grouping below.
+    if not isinstance(w, dict) or not isinstance(w.get("app"), str) or not w["app"]:
+        skipped += 1
+        print("  \033[0;31m✗\033[0m window without an app name in profile, skipped")
+        continue
+    if not isinstance(w.get("appPath", ""), str):
+        w["appPath"] = ""
+    if w.get("appPath"):
+        profile_paths.add(w["appPath"])
+    if not w.get("appPath") or w.get("method") == "bounds":
+        loose_names.add(w["app"])
+    # Position and size go into AppleScript source, so only plain numbers pass.
+    try:
+        w["x"], w["y"], w["w"], w["h"] = (int(float(w[k])) for k in ("x", "y", "w", "h"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        skipped += 1
+        print(f"  \033[0;31m✗\033[0m {w.get('app', '?')} — invalid position or size in profile, skipped")
+        continue
+    # A hand-edited title or z of another type would break title matching or
+    # the stacking sort halfway through restore: match without a title, and
+    # leave the window's stacking order alone.
+    if not isinstance(w.get("title"), str):
+        w["title"] = ""
+    if isinstance(w.get("z"), bool) or not isinstance(w.get("z"), (int, float)):
+        w.pop("z", None)
+    key = (w["app"], w.get("appPath", ""))
+    if key not in index:
+        g = {"app": w["app"], "path": w.get("appPath", ""), "saved": []}
+        index[key] = g
+        groups.append(g)
+    index[key]["saved"].append(w)
+
+def match(saved, live):
+    """Assign live windows (dicts: pid/idx/title/w/h) to saved slots. Returns
+    assignments of (live_window, saved_window). Live windows left over when
+    more are open than were saved are not assigned, so restore leaves them
+    alone: they can be settings windows, inspectors or palettes that no saved
+    tile fits."""
+    remaining = list(live)
+    assignments = []
+    matched = set()
+
+    # Pass 1: title match (exact → substring → fuzzy). Each stage runs over
+    # every saved slot before the next one, so a partial match can't take a
+    # window that is another slot's exact match.
+    for stage in ("exact", "substring", "fuzzy"):
+        for s in saved:
+            st = norm(s.get("title"))
+            if not st or id(s) in matched:
+                continue
+            found, best_ratio = None, 0.0
+            for l in remaining:
+                lt = norm(l["title"])
+                if not lt:
+                    continue
+                if stage == "exact":
+                    if lt == st:
+                        found = l
+                        break
+                elif stage == "substring":
+                    if st in lt or lt in st:
+                        found = l
+                        break
+                else:
+                    ratio = SequenceMatcher(None, st, lt).ratio()
+                    if ratio >= 0.6 and ratio > best_ratio:
+                        found, best_ratio = l, ratio
+            if found is not None:
+                remaining.remove(found)
+                matched.add(id(s))
+                assignments.append((found, s))
+    unmatched = [s for s in saved if id(s) not in matched]
+
+    # Pass 2: fallback for still-unmatched slots. Prefer live windows that have
+    # a title (Arc's window 1 is an untitled helper — the real window is #2),
+    # then the one whose size is closest to the saved tile, so a settings
+    # window or palette in front doesn't take the main window's tile.
+    for s in unmatched:
+        if remaining:
+            l = min(remaining, key=lambda l: (norm(l["title"]) == "",
+                                              abs(l["w"] - s["w"]) + abs(l["h"] - s["h"]),
+                                              l["idx"]))
+            remaining.remove(l)
+            assignments.append((l, s))
+        else:
+            s["_missing"] = True
+
+    return assignments
+
+table = process_table()
+
+# Windows successfully placed, tagged with the saved global stacking order.
+# Windows saved without a z (no stacking order captured) are left out, so
+# restore doesn't reorder them.
+placed_windows = []
+# Position in the profile, front to back within an app: breaks ties in z.
+file_pos = {id(w): i for i, w in enumerate(data["windows"])}
+# Pids already given to a group, so two saved copies can't share one process.
+claimed = set()
+
+for g in groups:
+    saved = g["saved"]
+    app = g["app"]
+    label = app
+    if g["path"]:
+        label = f"{app} ({os.path.basename(g['path'])})"
+
+    sibling_paths = {o["path"] for o in groups
+                     if o is not g and o["app"] == app and o["path"]}
+    pids = resolve_pids(app, g["path"], table, sibling_paths, claimed)
+    if not pids:
+        skipped += len(saved)
+        print(f"  \033[0;31m✗\033[0m {label} — not running")
+        continue
+    claimed.update(pids)
+
+    # App scripting by name reaches the first copy of a same-named app, so it
+    # is addressed by the resolved process's bundle path. Events sent to a
+    # bundle can still reach any running copy of it, so when another live
+    # process shares this one's bundle id the app's own scripting isn't used:
+    # it could move the other copy's windows. The exception is a copy that
+    # capture saved through its own scripting: capture asks each bundle once,
+    # so restore reaches the copy capture read.
+    proc = (next((p for p in table if p["pid"] == pids[0]), None)
+            if len(pids) == 1 else None)
+    shared = bool(proc and proc["bundle"] and any(
+        p["bundle"] == proc["bundle"] and p["pid"] != proc["pid"] for p in table))
+    saved_by_script = any(s.get("method") == "bounds" for s in saved)
+    script_app = ("" if shared and not saved_by_script
+                  else (proc["path"] if proc else "") or app)
+
+    live = gather_live(pids, script_app)
+    if not live:
+        skipped += len(saved)
+        print(f"  \033[0;31m✗\033[0m {label} — no windows found")
+        continue
+
+    assignments = match(saved, live)
+    skipped += sum(1 for s in saved if s.get("_missing"))
+
+    ok_front = 0
+    for l, s in assignments:
+        tgt = ("pid", l["pid"])
+        if place(tgt, script_app, l["via"], l["idx"], s["x"], s["y"], s["w"], s["h"]):
+            z = s.get("z")
+            if z is not None:
+                placed_windows.append({"pid": l["pid"], "idx": l["idx"],
+                                       "via": l["via"], "z": z,
+                                       "pos": file_pos.get(id(s), 0)})
+            ok_front += 1
         else:
             skipped += 1
-            print(f"  \033[0;31m✗\033[0m {app} — not running or fewer windows open")
-    except subprocess.TimeoutExpired:
-        skipped += 1
-        print(f"  \033[0;31m✗\033[0m {app} — timed out")
-    except Exception as e:
-        skipped += 1
-        print(f"  \033[0;31m✗\033[0m {app} — {e}")
+
+    restored += ok_front
+    if ok_front:
+        print(f"  \033[0;32m✓\033[0m {label} — {ok_front} placed")
+    else:
+        print(f"  \033[0;31m✗\033[0m {label} — no windows placed")
+
+# Rebuild stacking. macOS raises all of an app's windows together when it is
+# activated, so windows of different apps can't interleave. Raise each app's
+# windows back (highest z) to front (lowest z), then activate each app once,
+# ordered back to front by its frontmost saved window. The last app activated
+# owns the window that was frontmost when the layout was saved. Equal z falls
+# back to profile order, so the window saved further back is raised first.
+for e in sorted(placed_windows, key=lambda e: (e["z"], e["pos"]), reverse=True):
+    bring(e["pid"], e["idx"], e["via"])
+app_z = {}
+for e in placed_windows:
+    app_z[e["pid"]] = min(app_z.get(e["pid"], e["z"]), e["z"])
+for pid in sorted(app_z, key=app_z.get, reverse=True):
+    activate(pid)
 
 print(f"\n  \033[0;32m{restored} restored\033[0m", end="")
 if skipped:
@@ -294,37 +970,36 @@ if skipped:
 else:
     print()
 
-# Hide apps that are not part of this profile
-profile_apps = set(w["app"] for w in data["windows"])
-# System apps we should never hide
-never_hide = {"Finder", "SystemUIServer", "Control Center", "Dock", "WindowManager", "Notification Center"}
+# ─── Hide apps that are not part of this profile ────────────────────────────
+never_hide = {"Finder", "SystemUIServer", "Control Center", "Dock",
+              "WindowManager", "Notification Center", "loginwindow"}
 
-# Get all visible processes
-try:
-    result = subprocess.run(
-        ["osascript", "-e",
-         'tell application "System Events" to get name of every process whose visible is true'],
-        capture_output=True, text=True, timeout=5
-    )
-    visible_apps = [a.strip() for a in result.stdout.strip().split(",") if a.strip()]
-except Exception:
-    visible_apps = []
+def keep_visible(p, claimed, profile_paths, loose_names):
+    """Whether process p belongs to the layout: restore gave it a saved group
+    (which covers a moved app), it runs from a bundle path the profile saved,
+    or it is named like an app the profile saved without a path or through
+    the app's own scripting. Those names can't tell copies apart, and capture
+    leaves out a second copy that hides its windows, so all copies stay. A
+    copy of a saved app at another path, such as Work.app next to a saved
+    Personal.app, is not part of the layout."""
+    return (p["pid"] in claimed
+            or bool(p["path"] and p["path"] in profile_paths)
+            or p["name"] in loose_names or p["lname"] in loose_names)
 
 hidden = []
-for app_name in visible_apps:
-    if app_name in profile_apps or app_name in never_hide:
+for p in table:
+    app_name = p["name"]
+    if (not p["regular"] or app_name in never_hide or p["hidden"]
+            or keep_visible(p, claimed, profile_paths, loose_names)):
         continue
-    try:
-        script = f'tell application "System Events" to set visible of process "{app_name}" to false'
-        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=3)
+    script = f'tell application "System Events" to tell {texpr(("pid", p["pid"]))} to set visible to false'
+    _, err = run_osascript(script, timeout=3)
+    if not err:
         hidden.append(app_name)
-    except Exception:
-        pass
 
 if hidden:
-    hidden_list = ", ".join(hidden)
-    print(f"  \033[2mHidden: {hidden_list}\033[0m")
-PYEOF
+    print(f"  \033[2mHidden: {', '.join(sorted(set(hidden)))}\033[0m")
+PYRESTORE
 }
 
 cmd_list() {
@@ -336,24 +1011,43 @@ cmd_list() {
         [[ -f "$f" ]] || continue
         found=1
 
-        _KONTOR_FILE="$f" python3 << 'PYLIST'
+        # One broken profile (e.g. after `kontor edit`) must not hide the rest.
+        _KONTOR_FILE="$f" python3 << 'PYLIST' || true
 import json, os
 
-with open(os.environ['_KONTOR_FILE']) as fh:
-    d = json.load(fh)
+path = os.environ['_KONTOR_FILE']
+try:
+    with open(path) as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict):
+        raise ValueError('not a JSON object')
+except (OSError, ValueError) as e:
+    name = os.path.basename(path)[:-len('.json')]
+    print(f"  \033[1m{name}\033[0m  \033[0;31m(can't be read: {e})\033[0m")
+    print()
+    raise SystemExit(0)
 
 name = d.get('profile', 'unknown')
 desc = d.get('description', '')
 count = d.get('windowCount', '?')
 apps = d.get('apps', [])
-saved = d.get('savedAt', '?')[:16].replace('T', ' ')
+saved = str(d.get('savedAt', '?'))[:16].replace('T', ' ')
+
+def as_list(v):
+    """A hand-edited list field may hold one value or other types."""
+    return [str(x) for x in v] if isinstance(v, list) else ([str(v)] if v else [])
 
 print(f'  \033[1m{name}\033[0m  \033[2m({count} windows, saved {saved})\033[0m')
 if desc:
     print(f'    {desc}')
 if apps:
-    app_list = ", ".join(apps)
+    app_list = ", ".join(as_list(apps))
     print(f'    \033[0;36mApps:\033[0m {app_list}')
+displays = d.get('displays')
+if displays is None:
+    displays = d.get('display')
+if displays:
+    print(f'    \033[0;36mDisplays:\033[0m {", ".join(as_list(displays))}')
 print()
 PYLIST
     done
@@ -371,6 +1065,7 @@ cmd_rm() {
         echo -e "  Usage: ${CYAN}kontor rm <profile>${RESET}"
         return 1
     fi
+    validate_profile_name "$profile" || return 1
 
     local target="$LAYOUT_DIR/${profile}.json"
     if [[ ! -f "$target" ]]; then
@@ -386,10 +1081,12 @@ cmd_rename() {
     local old="${1:-}"
     local new="${2:-}"
     if [[ -z "$old" || -z "$new" ]]; then
-        echo -e "${RED}error:${RESET} Both old and new names required."
-        echo -e "  Usage: ${CYAN}kontor rename <old> <new>${RESET}"
+        echo -e "${RED}error:${RESET} Both the profile name and the new name are required."
+        echo -e "  Usage: ${CYAN}kontor rename <profile> <new-name>${RESET}"
         return 1
     fi
+    validate_profile_name "$old" || return 1
+    validate_new_profile_name "$new" || return 1
 
     local old_file="$LAYOUT_DIR/${old}.json"
     local new_file="$LAYOUT_DIR/${new}.json"
@@ -404,14 +1101,14 @@ cmd_rename() {
     fi
 
     # Update the profile name inside the JSON
-    python3 -c "
-import json
-with open('${old_file}') as f:
+    _KONTOR_OLD="$old_file" _KONTOR_NEW="$new_file" _KONTOR_NAME="$new" python3 << 'PYRENAME'
+import json, os
+with open(os.environ['_KONTOR_OLD']) as f:
     d = json.load(f)
-d['profile'] = '${new}'
-with open('${new_file}', 'w') as f:
+d['profile'] = os.environ['_KONTOR_NAME']
+with open(os.environ['_KONTOR_NEW'], 'w') as f:
     json.dump(d, f, indent=2)
-"
+PYRENAME
     rm "$old_file"
     echo -e "${GREEN}Renamed:${RESET} ${old} → ${new}"
 }
@@ -423,6 +1120,7 @@ cmd_edit() {
         echo -e "  Usage: ${CYAN}kontor edit <profile>${RESET}"
         return 1
     fi
+    validate_profile_name "$profile" || return 1
 
     local target="$LAYOUT_DIR/${profile}.json"
     if [[ ! -f "$target" ]]; then
@@ -430,7 +1128,10 @@ cmd_edit() {
         return 1
     fi
 
-    "${EDITOR:-vi}" "$target"
+    # VISUAL comes before EDITOR, as in git. Either can hold flags or a quoted
+    # path ("code --wait"), so the shell parses it, the way git runs it. The
+    # file name stays a separate word.
+    eval "${VISUAL:-${EDITOR:-vi}} \"\$target\""
 }
 
 cmd_current() {
@@ -462,16 +1163,145 @@ PYCURRENT
 cmd_displays() {
     echo -e "${BOLD}Connected displays:${RESET}"
     echo ""
-    system_profiler SPDisplaysDataType 2>/dev/null \
-        | grep -E '(Display Type|Resolution|Model|Name|Vendor|Serial|Main Display|Connection Type|Manufacturer)' \
-        | sed 's/^ */  /'
+
+    local lines name kind main res tag externals=""
+    lines="$(list_displays)"
+    if [[ -z "$lines" ]]; then
+        echo -e "  ${DIM}None detected (system_profiler returned no displays).${RESET}"
+        return 1
+    fi
+    while IFS=$'\t' read -r name kind main res; do
+        tag="external"
+        if [[ "$kind" == "builtin" ]]; then
+            tag="built-in"
+        else
+            externals+="${externals:+, }${name}"
+        fi
+        if [[ "$main" == "main" ]]; then
+            res="${res}  (main)"
+        fi
+        printf "  %-30s %-9s %s\n" "$name" "$tag" "$res"
+    done <<< "$lines"
     echo ""
-    echo -e "  ${DIM}Full output (for debugging):${RESET}"
-    system_profiler SPDisplaysDataType 2>/dev/null | sed 's/^/  /'
+
+    if [[ -n "$TARGET_DISPLAY" ]]; then
+        echo -e "  ${DIM}KONTOR_DISPLAY is set: restore requires a display matching '${TARGET_DISPLAY}'.${RESET}"
+    elif [[ -n "$externals" ]]; then
+        echo -e "  ${DIM}Profiles saved now restore only while connected to: ${externals}${RESET}"
+    else
+        echo -e "  ${DIM}No external displays: profiles saved now restore without a display check.${RESET}"
+    fi
+}
+
+# Name of the app that macOS asks permission for (the terminal running kontor).
+# __CFBundleIdentifier names the app macOS launched this shell from; inside
+# tmux it is the terminal that started the tmux server, and in Cursor it is
+# Cursor, where TERM_PROGRAM says "tmux" or "vscode".
+terminal_app_name() {
+    local name=""
+    if [[ -n "${__CFBundleIdentifier:-}" ]]; then
+        # shellcheck disable=SC2016  # the $ is JXA, not shell
+        name="$(osascript -l JavaScript -e 'function run(argv) {
+            ObjC.import("AppKit");
+            const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(argv[0]);
+            if (apps.count > 0 && !apps.objectAtIndex(0).localizedName.isNil())
+                return ObjC.unwrap(apps.objectAtIndex(0).localizedName);
+            const url = $.NSWorkspace.sharedWorkspace.URLForApplicationWithBundleIdentifier(argv[0]);
+            return url.isNil() ? "" : ObjC.unwrap($.NSFileManager.defaultManager.displayNameAtPath(url.path)).replace(/\.app$/, "");
+        }' "$__CFBundleIdentifier" 2>/dev/null || true)"
+    fi
+    if [[ -n "$name" ]]; then
+        echo "$name"
+        return
+    fi
+    case "${TERM_PROGRAM:-}" in
+        Apple_Terminal) echo "Terminal" ;;
+        iTerm.app)      echo "iTerm" ;;
+        vscode)         echo "Visual Studio Code" ;;
+        ""|tmux|screen) echo "your terminal app" ;;
+        *)              echo "$TERM_PROGRAM" ;;
+    esac
+}
+
+# Check everything kontor depends on, and trigger the macOS permission prompts
+# now so the first save or restore doesn't stall on them.
+cmd_doctor() {
+    local problems=0 app out
+    app="$(terminal_app_name)"
+
+    _ok()   { echo -e "  ${GREEN}✓${RESET} $*"; }
+    _bad()  { echo -e "  ${RED}✗${RESET} $*"; problems=$((problems + 1)); }
+    _hint() { echo -e "    ${DIM}$*${RESET}"; }
+
+    echo -e "${BOLD}kontor ${KONTOR_VERSION} doctor${RESET}"
     echo ""
-    echo -e "Lock kontor to a specific display:"
-    echo -e "  ${CYAN}export KONTOR_DISPLAY=\"YourModelName\"${RESET}"
-    echo -e "  ${DIM}(add to ~/.zshrc to persist)${RESET}"
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        _ok "macOS $(sw_vers -productVersion 2>/dev/null || echo '')"
+    else
+        _bad "Not macOS. kontor only works on macOS."
+        return 1
+    fi
+
+    if out="$(python3 -c 'import sys; print(sys.version.split()[0])' 2>/dev/null)"; then
+        _ok "python3 ${out}"
+    else
+        _bad "python3 not found"
+        _hint "Install the Xcode Command Line Tools: xcode-select --install"
+    fi
+
+    # Automation: talking to System Events. The first call shows a prompt.
+    if out="$(osascript -e 'tell application "System Events" to count processes' 2>&1)"; then
+        _ok "Automation access to System Events"
+    else
+        _bad "No Automation access to System Events"
+        if [[ "$out" == *"-1743"* ]]; then
+            _hint "Allow it under System Settings → Privacy & Security → Automation → ${app} → System Events"
+        else
+            _hint "$out"
+        fi
+    fi
+
+    # Accessibility: reading and moving other apps' windows. Asking with the
+    # prompt option adds the terminal to the list and shows the system dialog.
+    # shellcheck disable=SC2016  # the $ is JXA, not shell
+    out="$(osascript -l JavaScript -e 'ObjC.import("ApplicationServices"); $.AXIsProcessTrustedWithOptions($({AXTrustedCheckOptionPrompt: true}))' 2>/dev/null || true)"
+    if [[ "$out" == "true" ]]; then
+        _ok "Accessibility access"
+    else
+        _bad "No Accessibility access for ${app}"
+        _hint "Turn it on under System Settings → Privacy & Security → Accessibility,"
+        _hint "then restart ${app} and run kontor doctor again."
+    fi
+
+    local count shown_dir="$LAYOUT_DIR"
+    count="$(find "$LAYOUT_DIR" -maxdepth 1 -name '*.json' | wc -l | tr -d ' ')"
+    # Not ${LAYOUT_DIR/#$HOME/~}: bash 5 tilde-expands the replacement.
+    case "$LAYOUT_DIR" in
+        "$HOME"|"$HOME"/*) shown_dir="~${LAYOUT_DIR#"$HOME"}" ;;
+    esac
+    _ok "Profiles in ${shown_dir} (${count} saved)"
+
+    if out="$(command -v kontor 2>/dev/null)"; then
+        _ok "kontor on PATH (${out})"
+    else
+        _bad "kontor is not on your PATH"
+        _hint "Re-run the installer, or add the directory that holds kontor to PATH."
+    fi
+
+    out="$(list_displays | awk -F'\t' '{ printf "%s%s (%s)", (NR > 1 ? ", " : ""), $1, ($2 == "builtin" ? "built-in" : "external") }')"
+    if [[ -n "$out" ]]; then
+        _ok "Displays: ${out}"
+    else
+        _bad "Could not list displays (system_profiler returned nothing)"
+    fi
+
+    echo ""
+    if [[ $problems -gt 0 ]]; then
+        echo -e "${YELLOW}${problems} problem(s) found.${RESET} Fix them and run ${CYAN}kontor doctor${RESET} again."
+        return 1
+    fi
+    echo -e "${GREEN}All good.${RESET} Arrange your windows and run ${CYAN}kontor save <name>${RESET}."
 }
 
 cmd_help() {
@@ -481,27 +1311,37 @@ cmd_help() {
 
   Usage:
     kontor save <profile> [description]   Save current window layout
-    kontor <profile>                      Restore a saved layout
+    kontor <profile> [--force]            Restore a saved layout
     kontor list                           List all saved profiles
     kontor rm <profile>                   Delete a profile
-    kontor rename <old> <new>             Rename a profile
-    kontor edit <profile>                 Open profile in $EDITOR
+    kontor rename <profile> <new-name>    Rename a profile
+    kontor edit <profile>                 Open profile in $VISUAL or $EDITOR
     kontor current                        Show current window positions
     kontor displays                       Show connected displays
+    kontor doctor                         Check permissions and dependencies
+    kontor version                        Print the version
     kontor help                           Show this message
 
+  Restore only runs when the external displays the profile was saved on are
+  connected. --force skips that check.
+
+  A profile named like a command (doctor, version, restore) restores with
+  `kontor restore <profile>`, or rename it with `kontor rename`.
+
   Environment:
-    KONTOR_DISPLAY    Lock restore to a specific display model name
-                      (run `kontor displays` to find yours)
+    KONTOR_DISPLAY    Optional. Require a display whose name contains this
+                      value (or an external display whose serial number,
+                      product id or resolution does) instead of the
+                      displays stored in the profile
 
   Examples:
     kontor save code "IDE + terminal + browser"
     kontor code                           # restore it
     kontor save writing "Focused writing"
     kontor list                           # see all profiles
-    kontor rm old-setup                   # clean up
+    kontor rm scratch                     # delete a profile
 
-  Config: ~/.config/kontor/
+  Profiles: ~/.config/kontor/
 
 HELPEOF
 }
@@ -513,12 +1353,15 @@ main() {
 
     case "$cmd" in
         save)     shift; cmd_save "$@" ;;
+        restore)  shift; cmd_restore "$@" ;;
         list)     cmd_list ;;
         rm)       shift; cmd_rm "$@" ;;
         rename)   shift; cmd_rename "$@" ;;
         edit)     shift; cmd_edit "$@" ;;
         current)  cmd_current ;;
         displays) cmd_displays ;;
+        doctor)   cmd_doctor ;;
+        version|--version|-v) echo "kontor ${KONTOR_VERSION}" ;;
         help|--help|-h) cmd_help ;;
         -*)
             echo -e "${RED}Unknown flag:${RESET} $cmd"
@@ -527,7 +1370,7 @@ main() {
             ;;
         *)
             # Any other argument = profile name to restore
-            cmd_restore "$cmd"
+            cmd_restore "$@"
             ;;
     esac
 }
